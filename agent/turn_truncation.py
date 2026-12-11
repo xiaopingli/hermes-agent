@@ -244,9 +244,13 @@ class _Trunc(TruncationVerdict):
         agent = self.agent
         if cleanup:
             agent._cleanup_task_resources(self.effective_task_id)
-        agent._persist_session(self.messages, self.conversation_history)
+        # When a rollback path supplies result_messages, persist that list — not
+        # the pre-rollback self.messages — so session storage matches the turn
+        # result the caller receives (#4564).
+        persist_messages = self.messages if result_messages is None else result_messages
+        agent._persist_session(persist_messages, self.conversation_history)
         return self.done("return", stamp_failure(partial_result(
-            self.messages if result_messages is None else result_messages, self.api_call_count,
+            persist_messages, self.api_call_count,
             final_response, error, failed=failed, compression_exhausted=compression_exhausted,
         ), *failure))
 

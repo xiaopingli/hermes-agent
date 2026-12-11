@@ -225,7 +225,8 @@ def normalize_model_response(
         agent._incomplete_scratchpad_retries = 0
         rolled_back_messages = agent._get_messages_up_to_last_assistant(messages)
         agent._cleanup_task_resources(effective_task_id)
-        agent._persist_session(messages, conversation_history)
+        # Persist the same list we return so resume/search match the caller (#4564).
+        agent._persist_session(rolled_back_messages, conversation_history)
         return _verdict("return", partial_result(
             rolled_back_messages, api_call_count, "Incomplete REASONING_SCRATCHPAD after 2 retries"
         ))
