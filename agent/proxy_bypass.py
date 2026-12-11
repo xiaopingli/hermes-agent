@@ -91,16 +91,21 @@ def loopback_request_kwargs(url: str) -> dict:
 
 
 def add_loopback_no_proxy(env: dict) -> dict:
-    """Append the loopback hosts to ``NO_PROXY`` / ``no_proxy`` in ``env`` (both casings),
-    keeping every operator-provided entry; returns ``env``. An operator ``*`` (bypass everything)
-    already covers loopback and would stop being the wildcard once anything is appended to it."""
+    """Merge ``NO_PROXY`` / ``no_proxy`` in ``env`` with the loopback hosts and write the same value
+    to both casings; returns ``env``. The two spellings are unioned (first occurrence wins), so the
+    casing that was missing cannot shadow the operator's entries: urllib, requests and websockets
+    read ``no_proxy`` first when both exist. An operator ``*`` (bypass everything) already covers
+    loopback and would stop being the wildcard once anything is appended to it.
+    """
     if any("*" in no_proxy_entries(env.get(key) or "") for key in ("NO_PROXY", "no_proxy")):
-        return env  # both casings: requests/urllib read ``no_proxy`` first, so a loopback-only one would win
-    for key in ("NO_PROXY", "no_proxy"):
-        entries = no_proxy_entries(env.get(key) or "")
-        missing = [host for host in LOOPBACK_HOSTS if host not in entries]
-        if missing:
-            env[key] = ",".join(entries + missing)
+        return env
+    merged = list(dict.fromkeys(
+        entry
+        for key in ("NO_PROXY", "no_proxy")
+        for entry in no_proxy_entries(env.get(key) or "")
+    ))
+    merged += [host for host in LOOPBACK_HOSTS if host not in merged]
+    env["NO_PROXY"] = env["no_proxy"] = ",".join(merged)
     return env
 
 
