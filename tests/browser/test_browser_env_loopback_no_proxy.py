@@ -25,11 +25,15 @@ def stub_sanitized_env(monkeypatch):
     return holder
 
 
-@pytest.mark.parametrize("operator_key", ["NO_PROXY", "no_proxy"])
-def test_browser_env_merges_operator_no_proxy_into_both_casings(stub_sanitized_env, operator_key):
+@pytest.mark.parametrize("operator_env", [
+    {"NO_PROXY": "git.internal, 10.0.0.0/8"},
+    {"no_proxy": "git.internal, 10.0.0.0/8"},
+    {"NO_PROXY": "git.internal", "no_proxy": "10.0.0.0/8"},
+])
+def test_browser_env_merges_operator_no_proxy_into_both_casings(stub_sanitized_env, operator_env):
     # Either spelling may carry the operator's list; the child env must not hand urllib/requests a
     # loopback-only `no_proxy` that shadows it (#156568).
-    stub_sanitized_env[operator_key] = "git.internal, 10.0.0.0/8"
+    stub_sanitized_env.update(operator_env)
     env = bs.build_browser_env()
     assert env["NO_PROXY"] == "git.internal,10.0.0.0/8,127.0.0.1,localhost,::1"
     assert env["no_proxy"] == "git.internal,10.0.0.0/8,127.0.0.1,localhost,::1"
