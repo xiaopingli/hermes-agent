@@ -7,6 +7,8 @@
 for loopback URLs only.
 """
 
+import urllib.request
+
 import pytest
 
 import browser.session as bs
@@ -23,11 +25,26 @@ def stub_sanitized_env(monkeypatch):
     return holder
 
 
-def test_browser_env_appends_loopback_to_operator_no_proxy(stub_sanitized_env):
-    stub_sanitized_env["NO_PROXY"] = "git.internal, 10.0.0.0/8"
+@pytest.mark.parametrize("operator_key", ["NO_PROXY", "no_proxy"])
+def test_browser_env_merges_operator_no_proxy_into_both_casings(stub_sanitized_env, operator_key):
+    # Either spelling may carry the operator's list; the child env must not hand urllib/requests a
+    # loopback-only `no_proxy` that shadows it (#156568).
+    stub_sanitized_env[operator_key] = "git.internal, 10.0.0.0/8"
     env = bs.build_browser_env()
     assert env["NO_PROXY"] == "git.internal,10.0.0.0/8,127.0.0.1,localhost,::1"
-    assert env["no_proxy"] == "127.0.0.1,localhost,::1"
+    assert env["no_proxy"] == "git.internal,10.0.0.0/8,127.0.0.1,localhost,::1"
+
+
+def test_uppercase_only_operator_no_proxy_bypasses_its_host(monkeypatch):
+    for key in ("NO_PROXY", "no_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+        monkeypatch.delenv(key, raising=False)
+    env = add_loopback_no_proxy({"NO_PROXY": "browser,localhost,127.0.0.1", "HTTPS_PROXY": "http://proxy:8888"})
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    # urllib reads the lowercase key when both exist (two-pass, lowercase wins): the operator's
+    # CDP host must still bypass the proxy, and hosts it never listed must still use it.
+    assert urllib.request.proxy_bypass_environment("browser:3000") is True
+    assert urllib.request.proxy_bypass_environment("not-listed.example:443") is False
 
 
 def test_operator_no_proxy_wildcard_is_left_alone():
