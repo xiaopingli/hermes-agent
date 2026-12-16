@@ -2087,7 +2087,7 @@ class ContextCompressor(
             "Context compressor initialized: model=%s context_length=%d threshold=%d (%.0f%%) "
             "target_ratio=%.0f%% tail_budget=%d provider=%s base_url=%s",
             self.model, self._resolved_context_length, self.threshold_tokens,
-            self.threshold_percent * 100, self.summary_target_ratio * 100,
+            self.threshold_tokens * 100 / (self.context_length or 1), self.summary_target_ratio * 100,
             self.tail_token_budget,
             self.provider or "none", self.base_url or "none",
         )
@@ -4727,7 +4727,7 @@ Write only the summary body. Do not include any preamble or prefix."""
         )
         logger.info(
             "Model context limit: %d tokens (%.0f%% = %d)",
-            self.context_length, self.threshold_percent * 100, self.threshold_tokens,
+            self.context_length, self.threshold_tokens * 100 / (self.context_length or 1), self.threshold_tokens,
         )
         logger.info(
             "Summarizing turns %d-%d (%d turns), protecting %d head + %d tail messages",
