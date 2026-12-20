@@ -207,6 +207,19 @@ def _live_system_guard(request, monkeypatch):
     )
     _PROCESS_KILLERS = ("pkill", "killall", "taskkill", "skill", "fuser")
     _CONTAINER_RUNTIMES = ("docker", "podman", "nerdctl")
+    # Commands that tear down the developer's whole login/service manager rather than one
+    # Hermes unit: ``loginctl disable-linger`` (or terminate/kill of the user or a session)
+    # stops ``user@UID``, and ``systemctl [--user] exit|isolate|poweroff|...`` does the same
+    # or worse. Every user unit goes with it (gateway, dashboard, sync, MCP servers) and
+    # stays down until linger is turned back on, which no unit-level guard notices.
+    _SESSION_TEARDOWN = _re.compile(
+        r"(?:^|[\s'\"`;&|(])(?:\S*/)?"
+        r"(?:loginctl(?:\s+-{1,2}[\w=.-]+)*\s+"
+        r"(?:disable-linger|terminate-user|kill-user|terminate-session|kill-session|terminate-seat)"
+        r"|systemctl(?:\s+-{1,2}[\w=.-]+)*\s+"
+        r"(?:exit|isolate|poweroff|reboot|halt|kexec|soft-reboot))(?=$|[\s'\"`;&|)])",
+        _re.IGNORECASE,
+    )
 
     def _first_token_basename(cmd_str: str) -> str:
         try:
@@ -369,6 +382,15 @@ def _live_system_guard(request, monkeypatch):
                 "hermes-serve*, ...). Mock "
                 "subprocess.run / _run_systemctl in the test, or "
                 "mark with @pytest.mark.live_system_guard_bypass."
+            )
+        if _SESSION_TEARDOWN.search(_cmd_to_string(cmd)):
+            raise RuntimeError(
+                f"tests/conftest.py live-system guard: blocked "
+                f"subprocess.{name}({cmd!r}) — would tear down the developer's "
+                "user service manager (linger off / session terminate / "
+                "systemctl exit), stopping every user unit including the live "
+                "gateway until linger is re-enabled. Mock the loginctl/systemctl "
+                "call, or mark with @pytest.mark.live_system_guard_bypass."
             )
         if _is_process_killer(cmd):
             raise RuntimeError(

@@ -68,6 +68,54 @@ def test_gateway_start_on_the_host_is_still_blocked():
         subprocess.run(["python", "-m", "hermes_cli.main", "gateway", "start"], check=False)
 
 
+# Binaries live under a path that does not exist, so a guard regression fails the test with
+# FileNotFoundError / exit 127 instead of tearing down the runner's own user manager.
+_NO = "/nonexistent-live-guard-regression"
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        [f"{_NO}/loginctl", "disable-linger", "hermes-guard-nomatch"],
+        [f"{_NO}/loginctl", "--no-ask-password", "terminate-user", "hermes-guard-nomatch"],
+        [f"{_NO}/loginctl", "kill-user", "hermes-guard-nomatch"],
+        [f"{_NO}/loginctl", "terminate-session", "999999"],
+        [f"{_NO}/systemctl", "--user", "exit"],
+        [f"{_NO}/systemctl", "--user", "--no-block", "isolate", "exit.target"],
+        [f"{_NO}/systemctl", "poweroff"],
+        ["bash", "-c", f"{_NO}/loginctl disable-linger hermes-guard-nomatch"],
+        ["sudo", "-n", f"{_NO}/systemctl", "reboot"],
+        f"{_NO}/systemctl --user exit",
+    ],
+)
+def test_user_manager_teardown_is_blocked(cmd):
+    """Turning linger off, terminating the user/session, or ``systemctl exit`` stops
+    ``user@UID`` and with it every user unit, the live gateway included."""
+    with pytest.raises(RuntimeError, match="user service manager"):
+        subprocess.run(cmd, shell=isinstance(cmd, str), check=False)
+
+
+def test_user_manager_teardown_is_blocked_for_os_system():
+    # os.system on purpose: the guard wraps it separately. Constant string, nonexistent binary.
+    with pytest.raises(RuntimeError, match="user service manager"):
+        os.system(f"{_NO}/loginctl disable-linger hermes-guard-nomatch")
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        ["bash", "-c", f"{_NO}/systemctl --user is-active hermes-guard-nomatch || exit 0"],
+        ["bash", "-c", f"{_NO}/loginctl show-user hermes-guard-nomatch; exit 0"],
+        ["bash", "-c", f"{_NO}/loginctl enable-linger hermes-guard-nomatch; exit 0"],
+        ["bash", "-c", f"{_NO}/systemctl --user status exit-handler.service; exit 0"],
+    ],
+)
+def test_read_only_session_queries_are_not_blocked(cmd):
+    """A status query, an enable, or a unit merely NAMED like a verb is not a teardown."""
+    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.platforms("posix")
 def test_killing_an_own_group_whose_leader_is_reaped_mid_check_is_not_blocked(monkeypatch):
     """A cancelled exec quick command SIGKILLs its shell, then its group, while the command's
