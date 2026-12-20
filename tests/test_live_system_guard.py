@@ -108,6 +108,14 @@ _LOGINCTL = f"{_NO}/loginctl"
             ("restart", "user@1000"), ("stop", "user-1000.slice"), ("stop", "user.slice"),
         )),
         [_SYSTEMCTL, "--no-block", "stop", "user@1000"],
+        # a name without a unit suffix is a .service to systemctl
+        *([_SYSTEMCTL, "--user", "start", unit] for unit in (
+            "systemd-exit", "systemd-poweroff", "systemd-reboot", "systemd-halt",
+            "systemd-kexec", "systemd-soft-reboot",
+        )),
+        # a short option with its value attached does not eat the verb
+        [_SYSTEMCTL, "-tfoo", "start", "exit.target"],
+        [_SYSTEMCTL, "-Mguard@", "--user", "exit"],
         # argv items that are not str
         [_SYSTEMCTL.encode(), b"--user", b"exit"],
         [Path(_SYSTEMCTL), "--user", "exit"],
@@ -119,6 +127,7 @@ _LOGINCTL = f"{_NO}/loginctl"
         [f"{_NO}/sudo", "-nu", "root", _SYSTEMCTL, "reboot"],
         ["env", "-u", "GUARD_X", "GUARD_Y=1", _LOGINCTL, "kill-user", "guard-nomatch"],
         ["env", "-S", f"{_SYSTEMCTL} --user exit"],
+        ["env", "-S", _SYSTEMCTL, "--user", "exit"],  # env appends the trailing argv
         ["timeout", "5", _SYSTEMCTL, "--user", "exit"],
         ["flock", f"{_NO}/lock", "-c", f"{_SYSTEMCTL} --user exit"],
         [f"{_NO}/runuser", "-u", "root", "--", _SYSTEMCTL, "poweroff"],

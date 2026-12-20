@@ -309,8 +309,14 @@ def _live_system_guard(request, monkeypatch):
             return False  # ``--machine=x`` carries its own value
         if tok in valued:
             return True
-        # A short-option cluster takes a value when its last letter does: ``sudo -nu root``.
-        return not tok.startswith("--") and len(tok) > 2 and f"-{tok[-1]}" in valued
+        if tok.startswith("--"):
+            return False
+        # getopt: in a short cluster the first letter that takes a value eats the rest of the
+        # word, or the next word when it is the last letter (``sudo -nu root`` vs ``-Mhost``).
+        for pos, letter in enumerate(tok[1:], start=1):
+            if f"-{letter}" in valued:
+                return pos == len(tok) - 1
+        return False
 
     def _skip_options(tool: str, argv: list[str]) -> list[str]:
         # Drop leading options (and the value of options that take one) and VAR=val words.
@@ -341,7 +347,10 @@ def _live_system_guard(request, monkeypatch):
                 continue
             if depth >= 3:
                 return True, None
-            for seg in _split_shell(payload):
+            segments = _split_shell(payload)
+            if tool == "env" and segments:
+                segments[-1] = segments[-1] + args[i + 2:]  # GNU env -S appends trailing argv
+            for seg in segments:
                 hit = _teardown_in_argv(seg, depth + 1)
                 if hit:
                     return True, hit
@@ -349,8 +358,10 @@ def _live_system_guard(request, monkeypatch):
         return False, None
 
     def _is_teardown_unit(unit: str) -> bool:
-        return (unit in _TEARDOWN_UNITS
-                or bool(_re.fullmatch(r"user@[^/\s]+\.service|user@\d+|user(-\d+)?\.slice", unit)))
+        # systemctl appends ``.service`` to a name with no unit suffix: ``systemd-exit``.
+        full = unit if "." in unit.rsplit("@", 1)[-1] else f"{unit}.service"
+        return (full in _TEARDOWN_UNITS
+                or bool(_re.fullmatch(r"user@[^/\s]+\.service|user(-\d+)?\.slice", full)))
 
     def _teardown_in_argv(argv: list[str], depth: int = 0) -> str | None:
         while argv:
