@@ -230,9 +230,12 @@ def _live_system_guard(request, monkeypatch):
         "start", "stop", "restart", "try-restart", "reload-or-restart",
         "try-reload-or-restart", "kill", "isolate", "freeze",
     })
-    _TEARDOWN_TARGETS = frozenset({
+    # Targets that end the manager or the machine, and the services that carry them out.
+    _TEARDOWN_UNITS = frozenset({
         "exit.target", "poweroff.target", "reboot.target", "halt.target", "kexec.target",
         "soft-reboot.target", "rescue.target", "emergency.target", "shutdown.target",
+        "systemd-exit.service", "systemd-poweroff.service", "systemd-reboot.service",
+        "systemd-halt.service", "systemd-kexec.service", "systemd-soft-reboot.service",
     })
     # Options that consume the next word (``-M host``, ``--message why``), per tool.
     _OPTS_WITH_VALUE = {
@@ -254,22 +257,44 @@ def _live_system_guard(request, monkeypatch):
         "ionice": frozenset({"-c", "--class", "-n", "--classdata", "-p", "--pid"}),
         "flock": frozenset({"-w", "--timeout", "-E", "--conflict-exit-code"}),
         "xargs": frozenset({"-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s"}),
+        "systemd-run": frozenset({
+            "-u", "--unit", "-p", "--property", "--description", "--slice", "-E", "--setenv",
+            "--uid", "--gid", "--nice", "--working-directory", "-M", "--machine", "-H",
+            "--host", "--on-active", "--on-boot", "--on-startup", "--on-unit-active",
+            "--on-unit-inactive", "--on-calendar", "--timer-property", "--path-property",
+            "--socket-property", "--service-type",
+        }),
+        "runuser": frozenset({"-u", "--user", "-g", "--group", "-G", "--supp-group", "-s", "--shell", "-w", "--whitelist-environment"}),
+        "su": frozenset({"-g", "--group", "-G", "--supp-group", "-s", "--shell", "-w", "--whitelist-environment"}),
+        "doas": frozenset({"-u", "-C"}),
+        "exec": frozenset({"-a"}),
     }
     _SHELLS = frozenset({"sh", "bash", "zsh", "dash"})
-    _SEPARATORS = frozenset({";", "&&", "||", "|", "&", "(", ")", "\n", "|&", ";;"})
+    _SHELL_PUNCT = ";&|()<>"  # command separators and redirections
     _REMOTE_RUNNERS = frozenset({"ssh", "docker", "podman", "nerdctl", "kubectl", "machinectl"})
+    # Prefixes that run their remaining argv as the command, beyond _WRAPPER_COMMANDS.
+    _PREFIX_COMMANDS = frozenset({"command", "exec", "systemd-run", "runuser", "su", "doas"})
+    # Options whose value is itself a command line (``env -S``, ``flock -c``, ``su -c``).
+    _PAYLOAD_OPTS = {
+        "env": frozenset({"-S", "--split-string"}),
+        "flock": frozenset({"-c", "--command"}),
+        "runuser": frozenset({"-c", "--command"}),
+        "su": frozenset({"-c", "--command"}),
+    }
+    _ASSIGNMENT = _re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 
     def _split_shell(cmd_str: str) -> list[list[str]]:
-        # One argv per shell command: split on ; && || | & ( ) and newlines.
+        # One argv per shell command: split on ; && || | & ( ), newlines and redirections, so
+        # ``exit>/dev/null`` yields ``exit`` and ``2>&1`` never glues onto a unit name.
         try:
-            lexer = _shlex.shlex(cmd_str.replace("\n", " ; "), posix=True, punctuation_chars=";&|()")
+            lexer = _shlex.shlex(cmd_str.replace("\n", " ; "), posix=True, punctuation_chars=_SHELL_PUNCT)
             lexer.whitespace_split = True
             tokens = list(lexer)
         except ValueError:
             tokens = cmd_str.split()
         segments, current = [], []
         for tok in tokens:
-            if tok in _SEPARATORS or (tok and set(tok) <= set(";&|()")):
+            if tok and set(tok) <= set(_SHELL_PUNCT):
                 if current:
                     segments.append(current)
                 current = []
@@ -278,6 +303,14 @@ def _live_system_guard(request, monkeypatch):
         if current:
             segments.append(current)
         return segments
+
+    def _option_takes_value(tok: str, valued: frozenset) -> bool:
+        if "=" in tok:
+            return False  # ``--machine=x`` carries its own value
+        if tok in valued:
+            return True
+        # A short-option cluster takes a value when its last letter does: ``sudo -nu root``.
+        return not tok.startswith("--") and len(tok) > 2 and f"-{tok[-1]}" in valued
 
     def _skip_options(tool: str, argv: list[str]) -> list[str]:
         # Drop leading options (and the value of options that take one) and VAR=val words.
@@ -288,15 +321,42 @@ def _live_system_guard(request, monkeypatch):
             if tok == "--":
                 return argv[i + 1:]
             if tok.startswith("-") and len(tok) > 1:
-                i += 2 if (tok in valued and "=" not in tok) else 1
-            elif tool == "env" and "=" in tok:
+                i += 2 if _option_takes_value(tok, valued) else 1
+            elif tool == "env" and _ASSIGNMENT.match(tok):
                 i += 1
             else:
                 break
         return argv[i:]
 
+    def _payload_teardown(tool: str, args: list[str], depth: int) -> tuple[bool, str | None]:
+        # (found a command-line payload option, teardown inside it)
+        opts = _PAYLOAD_OPTS.get(tool, frozenset())
+        for i, tok in enumerate(args):
+            name, eq, inline = tok.partition("=")
+            if tok in opts and i + 1 < len(args):
+                payload = args[i + 1]
+            elif eq and name in opts and name.startswith("--"):
+                payload = inline
+            else:
+                continue
+            if depth >= 3:
+                return True, None
+            for seg in _split_shell(payload):
+                hit = _teardown_in_argv(seg, depth + 1)
+                if hit:
+                    return True, hit
+            return True, None
+        return False, None
+
+    def _is_teardown_unit(unit: str) -> bool:
+        return (unit in _TEARDOWN_UNITS
+                or bool(_re.fullmatch(r"user@[^/\s]+\.service|user@\d+|user(-\d+)?\.slice", unit)))
+
     def _teardown_in_argv(argv: list[str], depth: int = 0) -> str | None:
         while argv:
+            if _ASSIGNMENT.match(argv[0]):
+                argv = argv[1:]  # ``FOO=1 systemctl ...`` in a shell segment
+                continue
             head = argv[0].rsplit("/", 1)[-1]
             rest = argv[1:]
             if head in _REMOTE_RUNNERS:
@@ -311,10 +371,15 @@ def _live_system_guard(request, monkeypatch):
                                     return hit
                         return None
                 return None
-            if head in _WRAPPER_COMMANDS:
+            if head in _WRAPPER_COMMANDS or head in _PREFIX_COMMANDS:
+                found, hit = _payload_teardown(head, rest, depth)
+                if found:
+                    return hit
                 rest = _skip_options(head, rest)
                 if head in ("timeout", "flock") and rest:
                     rest = rest[1:]  # the duration / the lock file
+                if head == "su":
+                    return None  # without -c it is an interactive login, not a command
                 argv = rest
                 continue
             if head in ("loginctl", "systemctl"):
@@ -327,19 +392,20 @@ def _live_system_guard(request, monkeypatch):
                         return f"systemctl {verb}"
                     if verb in _SYSTEMCTL_UNIT_VERBS:
                         for unit in args[1:]:
-                            if unit.startswith("-"):
-                                continue
-                            if (unit in _TEARDOWN_TARGETS
-                                    or (unit.startswith("user@") and unit.endswith(".service"))
-                                    or _re.fullmatch(r"user(-\d+)?\.slice", unit)):
+                            if not unit.startswith("-") and _is_teardown_unit(unit):
                                 return f"systemctl {verb} {unit}"
             return None
         return None
 
-    def _session_teardown(cmd) -> str | None:
+    def _argv_word(item) -> str:
+        if isinstance(item, (bytes, bytearray, _os.PathLike)):
+            return _os.fsdecode(bytes(item) if isinstance(item, bytearray) else item)
+        return str(item)
+
+    def _session_teardown(cmd, cmd_str: str) -> str | None:
         if isinstance(cmd, (list, tuple)):
-            return _teardown_in_argv([str(t) for t in cmd])
-        for seg in _split_shell(_cmd_to_string(cmd)):
+            return _teardown_in_argv([_argv_word(t) for t in cmd])
+        for seg in _split_shell(cmd_str):
             hit = _teardown_in_argv(seg)
             if hit:
                 return hit
@@ -507,7 +573,8 @@ def _live_system_guard(request, monkeypatch):
                 "subprocess.run / _run_systemctl in the test, or "
                 "mark with @pytest.mark.live_system_guard_bypass."
             )
-        teardown = _session_teardown(cmd)
+        cmd_str = _cmd_to_string(cmd)
+        teardown = _session_teardown(cmd, cmd_str)
         if teardown:
             raise RuntimeError(
                 f"tests/conftest.py live-system guard: blocked "
@@ -535,7 +602,6 @@ def _live_system_guard(request, monkeypatch):
         # tree (PPid=1) and nearly impossible to trace without explicit
         # inotify/SHA watchdogs.  Any test that legitimately needs to exercise
         # the update-spawn path must mock subprocess.Popen explicitly.
-        cmd_str = _cmd_to_string(cmd)
         low = cmd_str.lower()
         if "update" in low and (
             # hermes update / hermes update --gateway / setsid bash -c ... hermes update

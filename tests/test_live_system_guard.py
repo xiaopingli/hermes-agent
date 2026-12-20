@@ -10,6 +10,7 @@ guard regression cannot kill anything.
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -73,31 +74,66 @@ def test_gateway_start_on_the_host_is_still_blocked():
 _NO = "/nonexistent-live-guard-regression"
 
 
+_SYSTEMCTL = f"{_NO}/systemctl"
+_LOGINCTL = f"{_NO}/loginctl"
+
+
 @pytest.mark.parametrize(
     "cmd",
     [
-        [f"{_NO}/loginctl", "disable-linger", "hermes-guard-nomatch"],
-        [f"{_NO}/loginctl", "--no-ask-password", "terminate-user", "hermes-guard-nomatch"],
-        [f"{_NO}/loginctl", "kill-user", "hermes-guard-nomatch"],
-        [f"{_NO}/loginctl", "terminate-session", "999999"],
-        [f"{_NO}/systemctl", "--user", "exit"],
-        [f"{_NO}/systemctl", "--user", "--no-block", "isolate", "exit.target"],
-        [f"{_NO}/systemctl", "poweroff"],
-        [f"{_NO}/systemctl", "--user", "start", "exit.target"],
-        [f"{_NO}/systemctl", "stop", "user@1000.service"],
-        [f"{_NO}/systemctl", "stop", "user-1000.slice"],
-        [f"{_NO}/systemctl", "start", "reboot.target"],
-        [f"{_NO}/systemctl", "-M", "hermes-guard@", "--user", "exit"],
-        [f"{_NO}/systemctl", "--message", "why", "reboot"],
-        [f"{_NO}/loginctl", "-H", "hermes-guard-host", "disable-linger", "hermes-guard-nomatch"],
-        ["bash", "-c", f"{_NO}/loginctl disable-linger hermes-guard-nomatch"],
-        ["bash", "-lc", f"true && {_NO}/systemctl --user exit"],
-        ["sudo", "-n", f"{_NO}/systemctl", "reboot"],
-        ["sudo", "-n", "-u", "root", f"{_NO}/systemctl", "reboot"],
-        ["env", "-u", "GUARD_X", "GUARD_Y=1", f"{_NO}/loginctl", "kill-user", "hermes-guard-nomatch"],
-        ["timeout", "5", f"{_NO}/systemctl", "--user", "exit"],
-        f"{_NO}/systemctl --user exit",
-        f"true; {_NO}/systemctl --user stop user@1000.service",
+        # loginctl verbs
+        [_LOGINCTL, "disable-linger", "guard-nomatch"],
+        [_LOGINCTL, "--no-ask-password", "terminate-user", "guard-nomatch"],
+        [_LOGINCTL, "kill-user", "guard-nomatch"],
+        [_LOGINCTL, "terminate-session", "999999"],
+        [_LOGINCTL, "kill-session", "999999"],
+        [_LOGINCTL, "terminate-seat", "seat-guard"],
+        [_LOGINCTL, "-H", "guard-host", "disable-linger", "guard-nomatch"],
+        # systemctl verbs
+        *([_SYSTEMCTL, "--user", verb] for verb in (
+            "exit", "isolate", "poweroff", "reboot", "halt", "kexec", "soft-reboot",
+            "rescue", "emergency",
+        )),
+        [_SYSTEMCTL, "-M", "guard@", "--user", "exit"],
+        [_SYSTEMCTL, "--message", "why", "reboot"],
+        # systemctl start/stop/... of a teardown unit, one case per name
+        *([_SYSTEMCTL, "--user", "start", unit] for unit in (
+            "exit.target", "poweroff.target", "reboot.target", "halt.target", "kexec.target",
+            "soft-reboot.target", "rescue.target", "emergency.target", "shutdown.target",
+            "systemd-exit.service", "systemd-poweroff.service", "systemd-reboot.service",
+            "systemd-halt.service", "systemd-kexec.service", "systemd-soft-reboot.service",
+        )),
+        *([_SYSTEMCTL, verb, unit] for verb, unit in (
+            ("stop", "user@1000.service"), ("stop", "user@1000"), ("kill", "user@1000"),
+            ("restart", "user@1000"), ("stop", "user-1000.slice"), ("stop", "user.slice"),
+        )),
+        [_SYSTEMCTL, "--no-block", "stop", "user@1000"],
+        # argv items that are not str
+        [_SYSTEMCTL.encode(), b"--user", b"exit"],
+        [Path(_SYSTEMCTL), "--user", "exit"],
+        # wrappers and prefixes
+        ["bash", "-c", f"{_LOGINCTL} disable-linger guard-nomatch"],
+        ["bash", "-lc", f"true && {_SYSTEMCTL} --user exit"],
+        [f"{_NO}/sudo", "-n", _SYSTEMCTL, "reboot"],
+        [f"{_NO}/sudo", "-n", "-u", "root", _SYSTEMCTL, "reboot"],
+        [f"{_NO}/sudo", "-nu", "root", _SYSTEMCTL, "reboot"],
+        ["env", "-u", "GUARD_X", "GUARD_Y=1", _LOGINCTL, "kill-user", "guard-nomatch"],
+        ["env", "-S", f"{_SYSTEMCTL} --user exit"],
+        ["timeout", "5", _SYSTEMCTL, "--user", "exit"],
+        ["flock", f"{_NO}/lock", "-c", f"{_SYSTEMCTL} --user exit"],
+        [f"{_NO}/runuser", "-u", "root", "--", _SYSTEMCTL, "poweroff"],
+        [f"{_NO}/runuser", "root", "-c", f"{_SYSTEMCTL} poweroff"],
+        [f"{_NO}/su", "-c", f"{_SYSTEMCTL} poweroff"],
+        [f"{_NO}/systemd-run", "--user", "--scope", "-p", "X=1", _SYSTEMCTL, "--user", "exit"],
+        [f"{_NO}/doas", "-u", "root", _SYSTEMCTL, "reboot"],
+        # shell strings
+        f"{_SYSTEMCTL} --user exit",
+        f"true; {_SYSTEMCTL} --user stop user@1000.service",
+        f"GUARD_X=1 {_SYSTEMCTL} --user exit",
+        f"command {_SYSTEMCTL} --user exit",
+        f"exec {_SYSTEMCTL} --user exit",
+        f"{_SYSTEMCTL} --user exit>/dev/null",
+        f"{_SYSTEMCTL} stop user@1000.service>/dev/null 2>&1",
     ],
 )
 def test_user_manager_teardown_is_blocked(cmd):
@@ -111,15 +147,16 @@ def test_user_manager_teardown_is_blocked(cmd):
 def test_user_manager_teardown_is_blocked_for_os_system():
     # os.system on purpose: the guard wraps it separately. Constant string, nonexistent binary.
     with pytest.raises(RuntimeError, match="user service manager"):
-        os.system(f"{_NO}/loginctl disable-linger hermes-guard-nomatch")
+        os.system(f"{_LOGINCTL} disable-linger guard-nomatch")
 
 
 @pytest.mark.parametrize(
     "cmd",
     [
-        ["bash", "-c", f"{_NO}/systemctl --user is-active hermes-guard-nomatch || exit 0"],
-        ["bash", "-c", f"{_NO}/loginctl show-user hermes-guard-nomatch; exit 0"],
-        ["bash", "-c", f"{_NO}/loginctl enable-linger hermes-guard-nomatch; exit 0"],
+        ["bash", "-c", f"{_NO}/systemctl --user is-active guard-nomatch || exit 0"],
+        ["bash", "-c", f"{_NO}/systemctl status user@1000 2>/dev/null; exit 0"],
+        ["bash", "-c", f"{_NO}/loginctl show-user guard-nomatch; exit 0"],
+        ["bash", "-c", f"{_NO}/loginctl enable-linger guard-nomatch; exit 0"],
         ["bash", "-c", f"{_NO}/systemctl --user status exit-handler.service; exit 0"],
         ["bash", "-c", f"{_NO}/systemctl --user start guard-nomatch.service; exit 0"],
         ["bash", "-c", "echo 'loginctl disable-linger x; systemctl --user exit' >/dev/null"],
@@ -137,7 +174,7 @@ def test_read_only_session_queries_are_not_blocked(cmd):
     "cmd",
     [
         [f"{_NO}/logger", "-t", "guard", "ran: systemctl --user exit; loginctl disable-linger x"],
-        [f"{_NO}/ssh", "hermes-guard-host", "systemctl", "--user", "exit"],
+        [f"{_NO}/ssh", "guard-host", "systemctl", "--user", "exit"],
         [f"{_NO}/docker", "exec", "ctr", "loginctl", "disable-linger", "x"],
     ],
 )
