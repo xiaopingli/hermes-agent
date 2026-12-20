@@ -121,7 +121,7 @@ def test_user_manager_teardown_is_blocked_for_os_system():
         ["bash", "-c", f"{_NO}/loginctl show-user hermes-guard-nomatch; exit 0"],
         ["bash", "-c", f"{_NO}/loginctl enable-linger hermes-guard-nomatch; exit 0"],
         ["bash", "-c", f"{_NO}/systemctl --user status exit-handler.service; exit 0"],
-        ["bash", "-c", f"{_NO}/systemctl --user start hermes-guard-nomatch.service; exit 0"],
+        ["bash", "-c", f"{_NO}/systemctl --user start guard-nomatch.service; exit 0"],
         ["bash", "-c", "echo 'loginctl disable-linger x; systemctl --user exit' >/dev/null"],
         ["bash", "-c", "grep -q 'systemctl --user exit' /dev/null; exit 0"],
     ],
@@ -136,13 +136,13 @@ def test_read_only_session_queries_are_not_blocked(cmd):
 @pytest.mark.parametrize(
     "cmd",
     [
-        [f"{_NO}/git", "commit", "-m", "systemctl --user exit"],
+        [f"{_NO}/logger", "-t", "guard", "ran: systemctl --user exit; loginctl disable-linger x"],
         [f"{_NO}/ssh", "hermes-guard-host", "systemctl", "--user", "exit"],
         [f"{_NO}/docker", "exec", "ctr", "loginctl", "disable-linger", "x"],
     ],
 )
 def test_teardown_text_in_arguments_or_remote_is_not_blocked(cmd):
-    """Only the command that runs HERE counts: a commit message, or a command sent over
+    """Only the command that runs HERE counts: a log message, or a command sent over
     ssh / into a container, reaches the (nonexistent) binary instead of the guard."""
     with pytest.raises(FileNotFoundError):
         subprocess.run(cmd, check=False)
