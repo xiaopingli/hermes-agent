@@ -207,19 +207,143 @@ def _live_system_guard(request, monkeypatch):
     )
     _PROCESS_KILLERS = ("pkill", "killall", "taskkill", "skill", "fuser")
     _CONTAINER_RUNTIMES = ("docker", "podman", "nerdctl")
-    # Commands that tear down the developer's whole login/service manager rather than one
-    # Hermes unit: ``loginctl disable-linger`` (or terminate/kill of the user or a session)
-    # stops ``user@UID``, and ``systemctl [--user] exit|isolate|poweroff|...`` does the same
-    # or worse. Every user unit goes with it (gateway, dashboard, sync, MCP servers) and
-    # stays down until linger is turned back on, which no unit-level guard notices.
-    _SESSION_TEARDOWN = _re.compile(
-        r"(?:^|[\s'\"`;&|(])(?:\S*/)?"
-        r"(?:loginctl(?:\s+-{1,2}[\w=.-]+)*\s+"
-        r"(?:disable-linger|terminate-user|kill-user|terminate-session|kill-session|terminate-seat)"
-        r"|systemctl(?:\s+-{1,2}[\w=.-]+)*\s+"
-        r"(?:exit|isolate|poweroff|reboot|halt|kexec|soft-reboot))(?=$|[\s'\"`;&|)])",
-        _re.IGNORECASE,
-    )
+    # Commands that stop the developer's whole user service manager (``user@UID``) or the
+    # machine, rather than one Hermes unit. Every user unit goes down with it (gateway,
+    # dashboard, sync, MCP servers) and their ``Restart=`` cannot help: the manager that
+    # would restart them is gone. Unit-level rules above never see these.
+    #   loginctl disable-linger | terminate-user | kill-user | terminate-session | ...
+    #   systemctl [opts] exit | isolate | poweroff | reboot | halt | kexec | soft-reboot | ...
+    #   systemctl [opts] start|stop|restart|kill|... exit.target | poweroff.target | ...
+    #                                              | user@UID.service | user-UID.slice
+    # Matched on the command that actually runs (argv[0] after wrappers such as sudo/env/
+    # timeout, and inside ``sh -c`` payloads), never on text an echo/grep/commit message
+    # merely mentions, and never inside ``ssh``/container exec, which acts elsewhere.
+    _LOGINCTL_TEARDOWN_VERBS = frozenset({
+        "disable-linger", "terminate-user", "kill-user",
+        "terminate-session", "kill-session", "terminate-seat",
+    })
+    _SYSTEMCTL_TEARDOWN_VERBS = frozenset({
+        "exit", "isolate", "poweroff", "reboot", "halt", "kexec", "soft-reboot",
+        "rescue", "emergency",
+    })
+    _SYSTEMCTL_UNIT_VERBS = frozenset({
+        "start", "stop", "restart", "try-restart", "reload-or-restart",
+        "try-reload-or-restart", "kill", "isolate", "freeze",
+    })
+    _TEARDOWN_TARGETS = frozenset({
+        "exit.target", "poweroff.target", "reboot.target", "halt.target", "kexec.target",
+        "soft-reboot.target", "rescue.target", "emergency.target", "shutdown.target",
+    })
+    # Options that consume the next word (``-M host``, ``--message why``), per tool.
+    _OPTS_WITH_VALUE = {
+        "systemctl": frozenset({
+            "-H", "--host", "-M", "--machine", "-t", "--type", "-p", "--property",
+            "-P", "-s", "--signal", "--kill-whom", "--kill-value", "--root", "--image",
+            "--message", "-n", "--lines", "-o", "--output", "--job-mode", "--what",
+            "--preset-mode", "--timestamp", "--state", "--reboot-argument",
+            "--boot-loader-entry", "--boot-loader-menu", "--when", "--drop-in",
+        }),
+        "loginctl": frozenset({
+            "-H", "--host", "-M", "--machine", "-p", "--property", "-P", "-s",
+            "--signal", "--kill-whom", "-n", "--lines", "-o", "--output",
+        }),
+        "sudo": frozenset({"-u", "-g", "-h", "-p", "-C", "-D", "-r", "-t", "-U", "-R", "-T"}),
+        "env": frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}),
+        "timeout": frozenset({"-s", "--signal", "-k", "--kill-after"}),
+        "nice": frozenset({"-n", "--adjustment"}),
+        "ionice": frozenset({"-c", "--class", "-n", "--classdata", "-p", "--pid"}),
+        "flock": frozenset({"-w", "--timeout", "-E", "--conflict-exit-code"}),
+        "xargs": frozenset({"-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s"}),
+    }
+    _SHELLS = frozenset({"sh", "bash", "zsh", "dash"})
+    _SEPARATORS = frozenset({";", "&&", "||", "|", "&", "(", ")", "\n", "|&", ";;"})
+    _REMOTE_RUNNERS = frozenset({"ssh", "docker", "podman", "nerdctl", "kubectl", "machinectl"})
+
+    def _split_shell(cmd_str: str) -> list[list[str]]:
+        # One argv per shell command: split on ; && || | & ( ) and newlines.
+        try:
+            lexer = _shlex.shlex(cmd_str.replace("\n", " ; "), posix=True, punctuation_chars=";&|()")
+            lexer.whitespace_split = True
+            tokens = list(lexer)
+        except ValueError:
+            tokens = cmd_str.split()
+        segments, current = [], []
+        for tok in tokens:
+            if tok in _SEPARATORS or (tok and set(tok) <= set(";&|()")):
+                if current:
+                    segments.append(current)
+                current = []
+            else:
+                current.append(tok)
+        if current:
+            segments.append(current)
+        return segments
+
+    def _skip_options(tool: str, argv: list[str]) -> list[str]:
+        # Drop leading options (and the value of options that take one) and VAR=val words.
+        valued = _OPTS_WITH_VALUE.get(tool, frozenset())
+        i = 0
+        while i < len(argv):
+            tok = argv[i]
+            if tok == "--":
+                return argv[i + 1:]
+            if tok.startswith("-") and len(tok) > 1:
+                i += 2 if (tok in valued and "=" not in tok) else 1
+            elif tool == "env" and "=" in tok:
+                i += 1
+            else:
+                break
+        return argv[i:]
+
+    def _teardown_in_argv(argv: list[str], depth: int = 0) -> str | None:
+        while argv:
+            head = argv[0].rsplit("/", 1)[-1]
+            rest = argv[1:]
+            if head in _REMOTE_RUNNERS:
+                return None  # acts on another host or inside a container
+            if head in _SHELLS:
+                for i, tok in enumerate(rest):
+                    if tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]:
+                        if depth < 3 and i + 1 < len(rest):
+                            for seg in _split_shell(rest[i + 1]):
+                                hit = _teardown_in_argv(seg, depth + 1)
+                                if hit:
+                                    return hit
+                        return None
+                return None
+            if head in _WRAPPER_COMMANDS:
+                rest = _skip_options(head, rest)
+                if head in ("timeout", "flock") and rest:
+                    rest = rest[1:]  # the duration / the lock file
+                argv = rest
+                continue
+            if head in ("loginctl", "systemctl"):
+                args = _skip_options(head, rest)
+                verb = args[0] if args else ""
+                if head == "loginctl" and verb in _LOGINCTL_TEARDOWN_VERBS:
+                    return f"loginctl {verb}"
+                if head == "systemctl":
+                    if verb in _SYSTEMCTL_TEARDOWN_VERBS:
+                        return f"systemctl {verb}"
+                    if verb in _SYSTEMCTL_UNIT_VERBS:
+                        for unit in args[1:]:
+                            if unit.startswith("-"):
+                                continue
+                            if (unit in _TEARDOWN_TARGETS
+                                    or (unit.startswith("user@") and unit.endswith(".service"))
+                                    or _re.fullmatch(r"user(-\d+)?\.slice", unit)):
+                                return f"systemctl {verb} {unit}"
+            return None
+        return None
+
+    def _session_teardown(cmd) -> str | None:
+        if isinstance(cmd, (list, tuple)):
+            return _teardown_in_argv([str(t) for t in cmd])
+        for seg in _split_shell(_cmd_to_string(cmd)):
+            hit = _teardown_in_argv(seg)
+            if hit:
+                return hit
+        return None
 
     def _first_token_basename(cmd_str: str) -> str:
         try:
@@ -383,14 +507,15 @@ def _live_system_guard(request, monkeypatch):
                 "subprocess.run / _run_systemctl in the test, or "
                 "mark with @pytest.mark.live_system_guard_bypass."
             )
-        if _SESSION_TEARDOWN.search(_cmd_to_string(cmd)):
+        teardown = _session_teardown(cmd)
+        if teardown:
             raise RuntimeError(
                 f"tests/conftest.py live-system guard: blocked "
-                f"subprocess.{name}({cmd!r}) — would tear down the developer's "
-                "user service manager (linger off / session terminate / "
-                "systemctl exit), stopping every user unit including the live "
-                "gateway until linger is re-enabled. Mock the loginctl/systemctl "
-                "call, or mark with @pytest.mark.live_system_guard_bypass."
+                f"subprocess.{name}({cmd!r}) — `{teardown}` would stop the "
+                "developer's user service manager (user@UID) or the machine, "
+                "taking every user unit down with it, the live gateway included. "
+                "Mock the loginctl/systemctl call, or mark with "
+                "@pytest.mark.live_system_guard_bypass."
             )
         if _is_process_killer(cmd):
             raise RuntimeError(

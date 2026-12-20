@@ -83,14 +83,27 @@ _NO = "/nonexistent-live-guard-regression"
         [f"{_NO}/systemctl", "--user", "exit"],
         [f"{_NO}/systemctl", "--user", "--no-block", "isolate", "exit.target"],
         [f"{_NO}/systemctl", "poweroff"],
+        [f"{_NO}/systemctl", "--user", "start", "exit.target"],
+        [f"{_NO}/systemctl", "stop", "user@1000.service"],
+        [f"{_NO}/systemctl", "stop", "user-1000.slice"],
+        [f"{_NO}/systemctl", "start", "reboot.target"],
+        [f"{_NO}/systemctl", "-M", "hermes-guard@", "--user", "exit"],
+        [f"{_NO}/systemctl", "--message", "why", "reboot"],
+        [f"{_NO}/loginctl", "-H", "hermes-guard-host", "disable-linger", "hermes-guard-nomatch"],
         ["bash", "-c", f"{_NO}/loginctl disable-linger hermes-guard-nomatch"],
+        ["bash", "-lc", f"true && {_NO}/systemctl --user exit"],
         ["sudo", "-n", f"{_NO}/systemctl", "reboot"],
+        ["sudo", "-n", "-u", "root", f"{_NO}/systemctl", "reboot"],
+        ["env", "-u", "GUARD_X", "GUARD_Y=1", f"{_NO}/loginctl", "kill-user", "hermes-guard-nomatch"],
+        ["timeout", "5", f"{_NO}/systemctl", "--user", "exit"],
         f"{_NO}/systemctl --user exit",
+        f"true; {_NO}/systemctl --user stop user@1000.service",
     ],
 )
 def test_user_manager_teardown_is_blocked(cmd):
-    """Turning linger off, terminating the user/session, or ``systemctl exit`` stops
-    ``user@UID`` and with it every user unit, the live gateway included."""
+    """Turning linger off, terminating the user/session, ``systemctl exit``, or starting
+    exit/poweroff targets stops ``user@UID`` (or the machine) and with it every user unit,
+    the live gateway included."""
     with pytest.raises(RuntimeError, match="user service manager"):
         subprocess.run(cmd, shell=isinstance(cmd, str), check=False)
 
@@ -108,12 +121,31 @@ def test_user_manager_teardown_is_blocked_for_os_system():
         ["bash", "-c", f"{_NO}/loginctl show-user hermes-guard-nomatch; exit 0"],
         ["bash", "-c", f"{_NO}/loginctl enable-linger hermes-guard-nomatch; exit 0"],
         ["bash", "-c", f"{_NO}/systemctl --user status exit-handler.service; exit 0"],
+        ["bash", "-c", f"{_NO}/systemctl --user start hermes-guard-nomatch.service; exit 0"],
+        ["bash", "-c", "echo 'loginctl disable-linger x; systemctl --user exit' >/dev/null"],
+        ["bash", "-c", "grep -q 'systemctl --user exit' /dev/null; exit 0"],
     ],
 )
 def test_read_only_session_queries_are_not_blocked(cmd):
-    """A status query, an enable, or a unit merely NAMED like a verb is not a teardown."""
+    """A status query, an enable, a unit merely NAMED like a verb, or text that only
+    mentions a teardown command is not a teardown."""
     result = subprocess.run(cmd, capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        [f"{_NO}/git", "commit", "-m", "systemctl --user exit"],
+        [f"{_NO}/ssh", "hermes-guard-host", "systemctl", "--user", "exit"],
+        [f"{_NO}/docker", "exec", "ctr", "loginctl", "disable-linger", "x"],
+    ],
+)
+def test_teardown_text_in_arguments_or_remote_is_not_blocked(cmd):
+    """Only the command that runs HERE counts: a commit message, or a command sent over
+    ssh / into a container, reaches the (nonexistent) binary instead of the guard."""
+    with pytest.raises(FileNotFoundError):
+        subprocess.run(cmd, check=False)
 
 
 @pytest.mark.platforms("posix")
